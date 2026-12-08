@@ -39,6 +39,10 @@ struct Ktx1Header {
 };
 static_assert(sizeof(Ktx1Header) == 64);
 
+constexpr u32 GL_UNSIGNED_BYTE_FORMAT = 0x1401;
+constexpr u32 GL_RGBA_FORMAT = 0x1908;
+constexpr u32 GL_BGRA_FORMAT = 0x80E1;
+
 struct BlockLayout {
     u32 width;
     u32 height;
@@ -122,6 +126,20 @@ bool ImageInterface::ReadKTX1Mip(std::vector<u8>& dst, u32& width, u32& height, 
     if (!ddsktx_parse(&info, &header, sizeof(header), nullptr) || info.width <= 0 || info.height <= 0) {
         return false;
     }
+    const bool rgba = info.format == DDSKTX_FORMAT_RGBA8;
+    const bool swizzle_bgra = rgba && header.gl_format == GL_BGRA_FORMAT;
+    if (header.gl_type_size != 1) {
+        return false;
+    }
+    if (rgba) {
+        if (header.gl_type != GL_UNSIGNED_BYTE_FORMAT ||
+            (header.gl_format != GL_RGBA_FORMAT && !swizzle_bgra)) {
+            return false;
+        }
+    } else if (header.gl_type != 0 || header.gl_format != 0) {
+        return false;
+    }
+
     const auto block = GetBlockLayout(info.format);
     if (block.bytes == 0) {
         return false;
@@ -151,6 +169,11 @@ bool ImageInterface::ReadKTX1Mip(std::vector<u8>& dst, u32& width, u32& height, 
             if (file.ReadBytes(dst.data(), dst.size()) != dst.size()) {
                 dst.clear();
                 return false;
+            }
+            if (swizzle_bgra) {
+                for (std::size_t i = 0; i < dst.size(); i += 4) {
+                    std::swap(dst[i], dst[i + 2]);
+                }
             }
             width = level_width;
             height = level_height;

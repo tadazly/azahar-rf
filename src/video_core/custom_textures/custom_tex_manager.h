@@ -24,9 +24,16 @@ namespace VideoCore {
 
 class SurfaceParams;
 
+enum class CustomUploadResult {
+    Uploaded,
+    WaitForBase,
+    Discard,
+};
+
 struct AsyncUpload {
+    const void* owner;
     const Material* material;
-    std::function<bool()> func;
+    std::function<CustomUploadResult()> func;
 };
 
 class CustomTexManager {
@@ -57,7 +64,11 @@ public:
     Material* GetMaterial(u64 data_hash);
 
     /// Decodes the textures in material to a consumable format and uploads it.
-    bool Decode(Material* material, std::function<bool()>&& upload);
+    bool Decode(const void* owner, Material* material,
+                std::function<CustomUploadResult()>&& upload);
+
+    /// Remove callbacks owned by a rasterizer cache that is being destroyed.
+    void CancelUploads(const void* owner);
 
     /// True when mipmap uploads should be skipped (legacy packs only)
     bool SkipMipmaps() const noexcept {

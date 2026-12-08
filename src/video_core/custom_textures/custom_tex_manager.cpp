@@ -51,6 +51,32 @@ std::optional<u64> ParseTextureHash(std::string_view digits) {
     return hash;
 }
 
+std::string NormalizePackPath(std::string_view path) {
+    std::string normalized;
+    normalized.reserve(path.size());
+    while (!path.empty()) {
+        const auto separator = path.find_first_of("/\\");
+        const auto component = path.substr(0, separator);
+        if (component == "..") {
+            if (normalized.empty()) {
+                return {};
+            }
+            const auto slash = normalized.rfind('/');
+            normalized.resize(slash == std::string::npos ? 0 : slash);
+        } else if (!component.empty() && component != ".") {
+            if (!normalized.empty()) {
+                normalized += '/';
+            }
+            normalized += component;
+        }
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        path.remove_prefix(separator + 1);
+    }
+    return normalized;
+}
+
 CustomFileFormat MakeFileFormat(std::string_view ext) {
     if (ext == "png") {
         return CustomFileFormat::PNG;
@@ -89,10 +115,15 @@ void CustomTexManager::TickFrame() {
             return;
         }
         switch (it->material->state) {
-        case DecodeState::Decoded:
-            it->func();
-            num_uploads++;
+        case DecodeState::Decoded: {
+            const auto result = it->func();
+            if (result == CustomUploadResult::WaitForBase) {
+                ++it;
+                continue;
+            }
+            num_uploads += result == CustomUploadResult::Uploaded;
             [[fallthrough]];
+        }
         case DecodeState::Failed:
             it = async_uploads.erase(it);
             continue;
@@ -143,15 +174,16 @@ void CustomTexManager::FindCustomTextures() {
         }
         if (texture->file_format == CustomFileFormat::KTX && !ktx_mip_mappings.empty() &&
             file.physicalName.starts_with(load_path)) {
-            // The scanner inserts another separator after the texture root.
-            std::string relative_path = file.physicalName.substr(load_path.size());
-            std::replace(relative_path.begin(), relative_path.end(), '\\', '/');
-            relative_path.erase(0, relative_path.find_first_not_of('/'));
+            const auto relative_path =
+                NormalizePackPath(std::string_view{file.physicalName}.substr(load_path.size()));
             const auto entry = ktx_mip_mappings.find(relative_path);
             if (entry != ktx_mip_mappings.end()) {
                 // Use the bounded reader for level zero of a mapped chain as well.
                 texture->ktx_mip = 0;
                 auto& levels = entry->second;
+                if (levels[0].empty()) {
+                    texture->hashes.clear();
+                }
                 for (const u64 hash : levels[0]) {
                     if (std::find(texture->hashes.begin(), texture->hashes.end(), hash) ==
                         texture->hashes.end()) {
@@ -358,10 +390,11 @@ Material* CustomTexManager::GetMaterial(u64 data_hash) {
     return it->second.get();
 }
 
-bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload) {
+bool CustomTexManager::Decode(const void* owner, Material* material,
+                              std::function<CustomUploadResult()>&& upload) {
     if (!async_custom_loading) {
         material->LoadFromDisk(flip_png_files);
-        return material->IsDecoded() && upload();
+        return material->IsDecoded() && upload() == CustomUploadResult::Uploaded;
     }
     if (material->IsFailed()) {
         return false;
@@ -371,10 +404,15 @@ bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload
         workers->QueueWork([material, this] { material->LoadFromDisk(flip_png_files); });
     }
     async_uploads.push_back({
+        .owner = owner,
         .material = material,
         .func = std::move(upload),
     });
     return false;
+}
+
+void CustomTexManager::CancelUploads(const void* owner) {
+    async_uploads.remove_if([owner](const AsyncUpload& upload) { return upload.owner == owner; });
 }
 
 bool CustomTexManager::ReadConfig(u64 title_id, bool options_only) {
@@ -420,12 +458,17 @@ bool CustomTexManager::ReadConfig(u64 title_id, bool options_only) {
             LOG_ERROR(Render, "ktx_mipmaps requires skip_mipmap to be false");
         } else {
             for (const auto& chain : chains->items()) {
-                auto file = chain.key();
-                std::replace(file.begin(), file.end(), '\\', '/');
+                const auto& key = chain.key();
+                if (key.starts_with('/') || key.starts_with('\\') ||
+                    (key.size() >= 2 && key[1] == ':')) {
+                    LOG_ERROR(Render, "KTX mip mapping requires a relative path: {}", key);
+                    continue;
+                }
+                auto file = NormalizePackPath(key);
                 const auto& levels = chain.value();
                 if (!file.ends_with(".ktx") || !levels.is_array() || levels.empty() ||
                     levels.size() > std::numeric_limits<u32>::digits) {
-                    LOG_ERROR(Render, "Invalid KTX mip mapping for {}", file);
+                    LOG_ERROR(Render, "Invalid KTX mip mapping for {}", key);
                     continue;
                 }
                 std::vector<std::vector<u64>> mapped_levels(levels.size());
@@ -449,7 +492,9 @@ bool CustomTexManager::ReadConfig(u64 title_id, bool options_only) {
                         parse(value);
                     }
                 }
-                ktx_mip_mappings.try_emplace(std::move(file), std::move(mapped_levels));
+                if (!ktx_mip_mappings.try_emplace(std::move(file), std::move(mapped_levels)).second) {
+                    LOG_ERROR(Render, "Duplicate KTX mip mapping for {}", key);
+                }
             }
         }
     }
