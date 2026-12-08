@@ -25,8 +25,17 @@ Existing `textures` mappings and filename-based replacements still work. Use onl
 
 ### Monster Hunter XX on Retroid Pocket Duo
 
-On the same daytime Jurassic Frontier Area 1 route at 4.5× top-screen resolution with the 60 FPS cheat, the original HD PNG pack averaged **35.84 FPS** while moving. Converting the area's textures to ASTC 4×4 with mipmaps raised that to **59.64–59.87 FPS**.
+Jurassic Frontier Area 1 was tested on Retroid Pocket Duo with Vulkan, the bundled Turnip for Azahar v51 driver, and the 60 FPS cheat. Both screens used the same resolution multiplier. The table gives average moving FPS with RF supersampling off / on.
 
-Supplying the mip levels keeps distant terrain from turning black. In a separate test, embedding the same ASTC mip levels in KTX1 cut the file count from **226 to 59**. The embedded chain averaged **59.89 FPS**, versus **59.96 FPS** with one file per level.
+| Resolution | Original HD PNG | Full ASTC KTX1 |
+| --- | ---: | ---: |
+| 5× | 28.40 / 27.59 | 57.48 / 54.03 |
+| 6× | 21.27 / 20.85 | 42.43 / 40.56 |
+| 7× | 16.51 / 16.24 | 32.05 / 30.83 |
+| 8× | 13.30 / 13.25 | 25.51 / 24.92 |
+
+Each setting was sampled once. Device thermal status varied at 7× and 8×.
+
+Embedding the supplied mip levels keeps distant terrain textured and cuts the full ASTC pack from **55,729** loose KTX files to **14,638**. In a separate 4.5× test with the same ASTC levels, embedded and split mipmaps averaged 59.89 and 59.96 FPS respectively.
 
 *Azahar RF is not affiliated with or endorsed by Nintendo or the Azahar project.*
