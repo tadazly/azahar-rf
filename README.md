@@ -38,4 +38,18 @@ Each setting was sampled once. Device thermal status varied at 7× and 8×.
 
 Embedding the supplied mip levels keeps distant terrain textured and cuts the full ASTC pack from **55,729** loose KTX files to **14,638**. In a separate 4.5× test with the same ASTC levels, embedded and split mipmaps averaged 59.89 and 59.96 FPS respectively.
 
+### Monster Hunter 4G on Retroid Pocket Duo
+
+The opening sandship was tested while sailing and during the Dah'ren Mohran encounter using Vulkan and the bundled Turnip for Azahar v51 driver. Both screens used the listed scale. The table compares average moving FPS for the original HD PNG pack and the ASTC 4×4 KTX1 pack with embedded mipmaps. Paired values show RF supersampling off / on, with off-only results at 3× and 4.5×.
+
+| Resolution | Sailing PNG | Sailing KTX1 | Dah'ren Mohran PNG | Dah'ren Mohran KTX1 |
+| --- | ---: | ---: | ---: | ---: |
+| 3× | 59.95 | 59.94 | 59.97 | 59.95 |
+| 4.5× | 59.95 | 59.73 | 59.95 | 59.73 |
+| 5× | 59.95 / 59.96 | 59.94 / 59.94 | 59.96 / 59.96 | 59.73 / 59.93 |
+| 6× | 59.97 / 59.96 | 59.74 / 59.73 | 58.48 / 57.39 | 59.95 / 59.42 |
+| 7× | 54.73 / 52.30 | 55.80 / 53.14 | 46.07 / 44.08 | 47.91 / 45.62 |
+
+In the Dah'ren Mohran encounter at 6× with supersampling on, moving P99 frame time dropped from **33.36 ms to 16.82 ms**. At 5× with supersampling off, the process RAM overlay showed **1,693 MB with PNG and 1,295 MB with KTX1** at the same starting point. Each setting was sampled once, and device thermal status differed between passes at some lower resolutions.
+
 *Azahar RF is not affiliated with or endorsed by Nintendo or the Azahar project.*
