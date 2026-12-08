@@ -2,6 +2,11 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
+#include <charconv>
+#include <limits>
+#include <optional>
+#include <string_view>
 #include <json.hpp>
 #include "common/file_util.h"
 #include "common/literals.h"
@@ -31,6 +36,19 @@ using namespace Common::Literals;
 
 bool IsPow2(u32 value) {
     return value != 0 && (value & (value - 1)) == 0;
+}
+
+std::optional<u64> ParseTextureHash(std::string_view digits) {
+    if (digits.starts_with("0x") || digits.starts_with("0X")) {
+        digits.remove_prefix(2);
+    }
+    u64 hash{};
+    const char* const end = digits.data() + digits.size();
+    const auto parsed = std::from_chars(digits.data(), end, hash, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        return std::nullopt;
+    }
+    return hash;
 }
 
 CustomFileFormat MakeFileFormat(std::string_view ext) {
@@ -94,31 +112,75 @@ void CustomTexManager::FindCustomTextures() {
     }
 
     const u64 title_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
-    const auto textures = GetTextures(title_id);
+    const std::string load_path =
+        fmt::format("{}textures/{:016X}/", GetUserPath(FileUtil::UserPath::LoadDir), title_id);
+    const auto textures = GetTextures(load_path);
     if (!ReadConfig(title_id)) {
         use_new_hash = false;
         skip_mipmap = true;
     }
 
     custom_textures.reserve(textures.size());
-    for (const FileUtil::FSTEntry& file : textures) {
-        if (file.isDirectory) {
-            continue;
-        }
-        custom_textures.push_back(std::make_unique<CustomTexture>(image_interface));
-        CustomTexture* const texture{custom_textures.back().get()};
-        if (!ParseFilename(file, texture)) {
-            continue;
-        }
+    const auto register_texture = [this](std::unique_ptr<CustomTexture> texture) {
         for (const u64 hash : texture->hashes) {
             auto& material = material_map[hash];
             if (!material) {
                 material = std::make_unique<Material>();
             }
             material->hash = hash;
-            material->AddMapTexture(texture);
+            material->AddMapTexture(texture.get());
+        }
+        custom_textures.emplace_back(std::move(texture));
+    };
+
+    for (const FileUtil::FSTEntry& file : textures) {
+        if (file.isDirectory) {
+            continue;
+        }
+        auto texture = std::make_unique<CustomTexture>(image_interface);
+        if (!ParseFilename(file, texture.get())) {
+            continue;
+        }
+        if (texture->file_format == CustomFileFormat::KTX && !ktx_mip_mappings.empty() &&
+            file.physicalName.starts_with(load_path)) {
+            // The scanner inserts another separator after the texture root.
+            std::string relative_path = file.physicalName.substr(load_path.size());
+            std::replace(relative_path.begin(), relative_path.end(), '\\', '/');
+            relative_path.erase(0, relative_path.find_first_not_of('/'));
+            const auto entry = ktx_mip_mappings.find(relative_path);
+            if (entry != ktx_mip_mappings.end()) {
+                // Use the bounded reader for level zero of a mapped chain as well.
+                texture->ktx_mip = 0;
+                auto& levels = entry->second;
+                for (const u64 hash : levels[0]) {
+                    if (std::find(texture->hashes.begin(), texture->hashes.end(), hash) ==
+                        texture->hashes.end()) {
+                        texture->hashes.push_back(hash);
+                    }
+                }
+                for (u32 level = 1; level < levels.size(); ++level) {
+                    if (levels[level].empty()) {
+                        continue;
+                    }
+                    auto mip = std::make_unique<CustomTexture>(image_interface);
+                    mip->path = texture->path;
+                    mip->file_format = texture->file_format;
+                    mip->type = texture->type;
+                    mip->ktx_mip = level;
+                    mip->hashes = std::move(levels[level]);
+                    register_texture(std::move(mip));
+                }
+                ktx_mip_mappings.erase(entry);
+            }
+        }
+        if (texture->IsParsed()) {
+            register_texture(std::move(texture));
         }
     }
+    for (const auto& entry : ktx_mip_mappings) {
+        LOG_ERROR(Render, "KTX file {} referenced by pack.json was not found", entry.first);
+    }
+    ktx_mip_mappings.clear();
     textures_loaded = true;
 }
 
@@ -299,7 +361,10 @@ Material* CustomTexManager::GetMaterial(u64 data_hash) {
 bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload) {
     if (!async_custom_loading) {
         material->LoadFromDisk(flip_png_files);
-        return upload();
+        return material->IsDecoded() && upload();
+    }
+    if (material->IsFailed()) {
+        return false;
     }
     if (material->IsUnloaded()) {
         material->state = DecodeState::Pending;
@@ -331,9 +396,16 @@ bool CustomTexManager::ReadConfig(u64 title_id, bool options_only) {
         return false;
     }
 
-    nlohmann::json json = nlohmann::json::parse(config, nullptr, false, true);
-
-    const auto& options = json["options"];
+    const auto json = nlohmann::json::parse(config, nullptr, false, true);
+    const auto options_it = json.find("options");
+    if (options_it == json.end() || !options_it->is_object() ||
+        !options_it->contains("skip_mipmap") || !(*options_it)["skip_mipmap"].is_boolean() ||
+        !options_it->contains("flip_png_files") || !(*options_it)["flip_png_files"].is_boolean() ||
+        !options_it->contains("use_new_hash") || !(*options_it)["use_new_hash"].is_boolean()) {
+        LOG_ERROR(Render, "Invalid texture options in {}", config_path);
+        return false;
+    }
+    const auto& options = *options_it;
     skip_mipmap = options["skip_mipmap"].get<bool>();
     flip_png_files = options["flip_png_files"].get<bool>();
     use_new_hash = options["use_new_hash"].get<bool>();
@@ -342,38 +414,79 @@ bool CustomTexManager::ReadConfig(u64 title_id, bool options_only) {
         return true;
     }
 
-    const auto& textures = json["textures"];
-    for (const auto& material : textures.items()) {
-        std::size_t idx{};
-        const u64 hash = std::stoull(material.key(), &idx, 16);
-        if (!idx) {
-            LOG_ERROR(Render, "Key {} is invalid, skipping", material.key());
+    const auto chains = json.find("ktx_mipmaps");
+    if (chains != json.end() && chains->is_object()) {
+        if (skip_mipmap && !chains->empty()) {
+            LOG_ERROR(Render, "ktx_mipmaps requires skip_mipmap to be false");
+        } else {
+            for (const auto& chain : chains->items()) {
+                auto file = chain.key();
+                std::replace(file.begin(), file.end(), '\\', '/');
+                const auto& levels = chain.value();
+                if (!file.ends_with(".ktx") || !levels.is_array() || levels.empty() ||
+                    levels.size() > std::numeric_limits<u32>::digits) {
+                    LOG_ERROR(Render, "Invalid KTX mip mapping for {}", file);
+                    continue;
+                }
+                std::vector<std::vector<u64>> mapped_levels(levels.size());
+                for (std::size_t mip = 0; mip < levels.size(); ++mip) {
+                    const auto parse = [&](const nlohmann::json& value) {
+                        if (value.is_string()) {
+                            if (const auto hash =
+                                    ParseTextureHash(value.get_ref<const std::string&>())) {
+                                mapped_levels[mip].push_back(*hash);
+                                return;
+                            }
+                        }
+                        LOG_ERROR(Render, "Invalid hash for KTX mip {} in {}", mip, file);
+                    };
+                    const auto& value = levels[mip];
+                    if (value.is_array()) {
+                        for (const auto& hash : value) {
+                            parse(hash);
+                        }
+                    } else if (!value.is_null()) {
+                        parse(value);
+                    }
+                }
+                ktx_mip_mappings.try_emplace(std::move(file), std::move(mapped_levels));
+            }
+        }
+    }
+
+    const auto textures = json.find("textures");
+    if (textures == json.end() || !textures->is_object()) {
+        return true;
+    }
+    for (const auto& material : textures->items()) {
+        const auto& key = material.key();
+        const auto hash = ParseTextureHash(key);
+        if (!hash) {
+            LOG_ERROR(Render, "Key {} is invalid, skipping", key);
             continue;
         }
-        const auto parse = [&](const std::string& file) {
-            const std::string filename{FileUtil::GetFilename(file)};
-            auto [it, new_hash] = path_to_hash_map.try_emplace(filename);
-            it->second.push_back(hash);
+        const auto parse = [&](const nlohmann::json& value) {
+            if (value.is_string()) {
+                const std::string filename{
+                    FileUtil::GetFilename(value.get_ref<const std::string&>())};
+                path_to_hash_map[filename].push_back(*hash);
+                return;
+            }
+            LOG_ERROR(Render, "Material with key {} has an invalid texture mapping", key);
         };
-        const auto value = material.value();
-        if (value.is_string()) {
-            const auto file = value.get<std::string>();
-            parse(file);
-        } else if (value.is_array()) {
-            const auto files = value.get<std::vector<std::string>>();
-            for (const std::string& file : files) {
+        const auto& value = material.value();
+        if (value.is_array()) {
+            for (const auto& file : value) {
                 parse(file);
             }
         } else {
-            LOG_ERROR(Render, "Material with key {} is invalid", material.key());
+            parse(value);
         }
     }
     return true;
 }
 
-std::vector<FileUtil::FSTEntry> CustomTexManager::GetTextures(u64 title_id) {
-    const std::string load_path =
-        fmt::format("{}textures/{:016X}/", GetUserPath(FileUtil::UserPath::LoadDir), title_id);
+std::vector<FileUtil::FSTEntry> CustomTexManager::GetTextures(const std::string& load_path) {
     if (!FileUtil::Exists(load_path)) {
         FileUtil::CreateFullPath(load_path);
     }

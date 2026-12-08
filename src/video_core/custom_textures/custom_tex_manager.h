@@ -74,7 +74,7 @@ private:
     bool ParseFilename(const FileUtil::FSTEntry& file, CustomTexture* texture);
 
     /// Returns a vector of all custom texture files.
-    std::vector<FileUtil::FSTEntry> GetTextures(u64 title_id);
+    std::vector<FileUtil::FSTEntry> GetTextures(const std::string& load_path);
 
     /// Creates the thread workers.
     void CreateWorkers();
@@ -85,6 +85,7 @@ private:
     std::unordered_set<u64> dumped_textures;
     std::unordered_map<u64, std::unique_ptr<Material>> material_map;
     std::unordered_map<std::string, std::vector<u64>> path_to_hash_map;
+    std::unordered_map<std::string, std::vector<std::vector<u64>>> ktx_mip_mappings;
     std::vector<std::unique_ptr<CustomTexture>> custom_textures;
     std::list<AsyncUpload> async_uploads;
     std::unique_ptr<Common::ThreadWorker> workers;
